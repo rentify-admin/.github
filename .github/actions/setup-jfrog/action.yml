@@ -1,0 +1,66 @@
+# ==============================================================================
+# COMPOSITE ACTION: Setup JFrog
+# ==============================================================================
+# Authenticates Composer against our JFrog registry using the workflow's GitHub
+# OIDC token, so no JFrog credential is stored in the repository. The JFrog
+# access token it receives is scoped to the Verifast project, expires after 15
+# minutes, and is exported as COMPOSER_AUTH for the rest of the job.
+#
+# The calling job must grant `id-token: write`.
+# ==============================================================================
+name: Setup JFrog
+description: Authenticate Composer against JFrog with the workflow's GitHub OIDC token
+
+inputs:
+    jfrog-url:
+        description: JFrog platform URL
+        required: false
+        default: https://verifast.jfrog.io
+    oidc-provider:
+        description: Name of the OIDC integration configured in JFrog
+        required: false
+        default: github-rentify-admin
+    oidc-audience:
+        description: Audience the JFrog OIDC integration expects
+        required: false
+        default: jfrog-github
+
+runs:
+    using: composite
+    steps:
+        -   name: Exchange GitHub OIDC token for a JFrog access token
+            shell: bash
+            env:
+                JFROG_URL: ${{ inputs.jfrog-url }}
+                OIDC_PROVIDER: ${{ inputs.oidc-provider }}
+                OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+            run: |
+                set -euo pipefail
+
+                if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+                    echo "::error::No GitHub OIDC token available; grant the job 'id-token: write'"
+                    exit 1
+                fi
+
+                id_token=$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+                    "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}" | jq -r '.value')
+
+                response=$(jq -n --arg token "$id_token" --arg provider "$OIDC_PROVIDER" '{
+                        grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+                        subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+                        subject_token: $token,
+                        provider_name: $provider
+                    }' \
+                    | curl -sS -X POST -H 'Content-Type: application/json' -d @- \
+                        "${JFROG_URL}/access/api/v1/oidc/token")
+
+                access_token=$(jq -r '.access_token // empty' <<< "$response")
+
+                if [ -z "$access_token" ]; then
+                    echo "::error::JFrog did not return an access token: $(jq -c '.errors // .' <<< "$response")"
+                    exit 1
+                fi
+
+                echo "::add-mask::${access_token}"
+                jq -cn --arg host "${JFROG_URL#https://}" --arg token "$access_token" '{bearer: {($host): $token}}' \
+                    | sed 's/^/COMPOSER_AUTH=/' >> "$GITHUB_ENV"
