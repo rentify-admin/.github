@@ -39,3 +39,36 @@ jobs:
   version comes from the tag; a `version` in `composer.json` must match it.
 - npm packages are installed, built with `build-script` (if set) and packed; `package.json`'s `version` must match
   the tag, with or without a leading `v`.
+
+## Installing packages from JFrog in CI
+
+Packages install their sibling packages from JFrog, not from GitHub. Their
+`composer.json` lists our JFrog Composer registry instead of GitHub `vcs`
+repositories:
+
+```json
+"repositories": [
+    {
+        "type": "composer",
+        "url": "https://verifast.jfrog.io/artifactory/api/composer/verifast-composer"
+    },
+    {
+        "packagist.org": false
+    }
+]
+```
+
+In CI, the `setup-jfrog` action logs Composer in to JFrog with the job's GitHub
+OIDC token, so no credential is stored in the repository. Run it before
+`composer install`, in a job that grants `id-token: write`:
+
+```yaml
+-   name: Log in to JFrog
+    uses: rentify-admin/.github/.github/actions/setup-jfrog@master
+```
+
+On your own machine, log in once with a JFrog identity token:
+
+```bash
+composer config --global bearer.verifast.jfrog.io <token>
+```
