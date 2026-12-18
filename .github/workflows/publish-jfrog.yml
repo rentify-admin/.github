@@ -1,0 +1,212 @@
+# ==============================================================================
+# REUSABLE WORKFLOW: Publish to JFrog
+# ==============================================================================
+# Uploads the tagged version of the calling repository to the Verifast JFrog
+# registry, where the apps install our private packages from.
+#
+# - composer: the tag's files, zipped with `git archive`, go to
+#   verifast-composer-local as <vendor>/<package>/<package>-<tag>.zip.
+# - npm: the package is built and packed, and the tarball goes to
+#   verifast-npm-local, as `npm publish` would lay it out.
+#
+# JFrog grants upload rights only to tag builds running this file from master
+# (identity mapping rentify-admin-publish), and never lets a version be
+# overwritten. Re-running a tag that is already published from the same commit
+# succeeds without uploading again.
+#
+# Call it from each package repository; the calling job must grant
+# `id-token: write`:
+#
+#   on:
+#     push:
+#       tags: ["*"]
+#   jobs:
+#     publish:
+#       permissions:
+#         contents: read
+#         id-token: write
+#       uses: rentify-admin/.github/.github/workflows/publish-jfrog.yml@master
+#       with:
+#         type: composer
+# ==============================================================================
+name: Publish to JFrog
+
+on:
+  workflow_call:
+    inputs:
+      type:
+        description: Package type, composer or npm
+        required: true
+        type: string
+      node-version:
+        description: Node.js version used to build an npm package
+        required: false
+        type: string
+        default: "22"
+      build-script:
+        description: npm script that builds an npm package before it is packed
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      JFROG_URL: https://verifast.jfrog.io
+      PACKAGE_TYPE: ${{ inputs.type }}
+      TAG: ${{ github.ref_name }}
+
+    steps:
+      - name: Check the run is for a tag
+        if: github.ref_type != 'tag'
+        run: |
+          echo "::error::Packages are published from tag pushes only, not ${GITHUB_REF}"
+          exit 1
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Package the Composer package
+        if: inputs.type == 'composer'
+        run: |
+          set -euo pipefail
+
+          name=$(jq -r '.name // empty' composer.json)
+          declared=$(jq -r '.version // empty' composer.json)
+
+          if [ -z "$name" ]; then
+              echo "::error::composer.json has no name"
+              exit 1
+          fi
+
+          if [ -n "$declared" ] && [ "${declared#v}" != "${TAG#v}" ]; then
+              echo "::error::composer.json declares version ${declared}, but the tag is ${TAG}"
+              exit 1
+          fi
+
+          file="${name#*/}-${TAG}.zip"
+          git archive --format=zip -o "${RUNNER_TEMP}/${file}" HEAD
+
+          {
+              echo "ARTIFACT=${RUNNER_TEMP}/${file}"
+              echo "ARTIFACT_PATH=verifast-composer-local/${name}/${file}"
+              echo "ARTIFACT_PROPERTIES=composer.version=${TAG}"
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        if: inputs.type == 'npm'
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Package the npm package
+        if: inputs.type == 'npm'
+        env:
+          BUILD_SCRIPT: ${{ inputs.build-script }}
+        run: |
+          set -euo pipefail
+
+          name=$(jq -r '.name // empty' package.json)
+          version=$(jq -r '.version // empty' package.json)
+
+          if [ -z "$name" ] || [ -z "$version" ]; then
+              echo "::error::package.json has no name or version"
+              exit 1
+          fi
+
+          if [ "$version" != "${TAG#v}" ]; then
+              echo "::error::package.json is at version ${version}, but the tag is ${TAG}"
+              exit 1
+          fi
+
+          npm ci
+
+          if [ -n "$BUILD_SCRIPT" ]; then
+              npm run "$BUILD_SCRIPT"
+          fi
+
+          tarball=$(npm pack --pack-destination "$RUNNER_TEMP" --json | jq -r '.[0].filename')
+
+          {
+              echo "ARTIFACT=${RUNNER_TEMP}/${tarball}"
+              echo "ARTIFACT_PATH=verifast-npm-local/${name}/-/${name}-${version}.tgz"
+              echo "ARTIFACT_PROPERTIES=npm.version=${version}"
+          } >> "$GITHUB_ENV"
+
+      - name: Log in to JFrog
+        env:
+          OIDC_PROVIDER: github-rentify-admin
+          OIDC_AUDIENCE: jfrog-github
+        run: |
+          set -euo pipefail
+
+          id_token=$(curl -sSf -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+              "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}" | jq -r '.value')
+
+          response=$(jq -n --arg token "$id_token" --arg provider "$OIDC_PROVIDER" '{
+                  grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+                  subject_token_type: "urn:ietf:params:oauth:token-type:id_token",
+                  subject_token: $token,
+                  provider_name: $provider
+              }' \
+              | curl -sS -X POST -H 'Content-Type: application/json' -d @- \
+                  "${JFROG_URL}/access/api/v1/oidc/token")
+
+          access_token=$(jq -r '.access_token // empty' <<< "$response")
+
+          if [ -z "$access_token" ]; then
+              echo "::error::JFrog did not return an access token: $(jq -c '.errors // .' <<< "$response")"
+              exit 1
+          fi
+
+          echo "::add-mask::${access_token}"
+          echo "JFROG_TOKEN=${access_token}" >> "$GITHUB_ENV"
+
+      - name: Upload to JFrog
+        run: |
+          set -euo pipefail
+
+          url="${JFROG_URL}/artifactory/${ARTIFACT_PATH}"
+          revision="${GITHUB_SHA}"
+          auth="Authorization: Bearer ${JFROG_TOKEN}"
+
+          status=$(curl -sS -o "${RUNNER_TEMP}/existing.json" -w '%{http_code}' -H "$auth" \
+              "${JFROG_URL}/artifactory/api/storage/${ARTIFACT_PATH}?properties=vcs.revision")
+
+          if [ "$status" = "200" ]; then
+              published=$(jq -r '.properties["vcs.revision"][0] // empty' "${RUNNER_TEMP}/existing.json")
+
+              if [ "$published" = "$revision" ]; then
+                  echo "::notice::${TAG} is already in JFrog from ${revision}; nothing to upload"
+                  exit 0
+              fi
+
+              echo "::error::${ARTIFACT_PATH} is already in JFrog from commit ${published:-unknown}, not ${revision}." \
+                  "Published versions can't be replaced: tag a new version instead."
+              exit 1
+          fi
+
+          if [ "$status" != "404" ]; then
+              echo "::error::Checking JFrog for ${ARTIFACT_PATH} returned HTTP ${status}"
+              exit 1
+          fi
+
+          properties="${ARTIFACT_PROPERTIES};vcs.revision=${revision};vcs.url=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          curl -sS --fail-with-body -o "${RUNNER_TEMP}/upload.json" -H "$auth" \
+              -H "X-Checksum-Sha1: $(sha1sum "$ARTIFACT" | cut -d' ' -f1)" \
+              -H "X-Checksum-Sha256: $(sha256sum "$ARTIFACT" | cut -d' ' -f1)" \
+              -T "$ARTIFACT" "${url};${properties}"
+
+          echo "::notice::Published ${PACKAGE_TYPE} ${TAG} to ${ARTIFACT_PATH}"
