@@ -15,8 +15,8 @@ name = "default"
 default = true
 
 [[source]]
-name = "sinemacula"
-repository = "https://github.com/sinemacula/coding-standards"
+name = "coding-standards"
+repository = "https://github.com/rentify-admin/coding-standards"
 tag = "v1.0.4"
 
 [[plugin]]
